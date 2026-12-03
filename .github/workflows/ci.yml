@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "cursor/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: deny aes
+        run: |
+          if cargo tree -i aes 2>/dev/null | grep -q aes; then
+            echo "AES crate found in dependency graph" >&2
+            cargo tree -i aes
+            exit 1
+          fi
+          echo "No aes crate in dependency graph"
+      - name: cargo-deny (optional)
+        continue-on-error: true
+        run: |
+          cargo install cargo-deny --locked || true
+          cargo deny check bans || true

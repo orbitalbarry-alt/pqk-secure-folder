@@ -1,0 +1,24 @@
+[package]
+name = "pqk-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Hybrid ML-KEM-1024 + X25519 crypto core for PQK Secure Folder"
+publish = false
+
+[dependencies]
+argon2 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+kem = { workspace = true }
+ml-kem = { workspace = true }
+rand_core = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
