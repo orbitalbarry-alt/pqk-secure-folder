@@ -1,0 +1,30 @@
+# cargo-deny configuration: block AES from the dependency graph.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "warn"
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    { name = "aes", reason = "PQK forbids AES anywhere in the stack" },
+    { name = "aes-gcm", reason = "PQK forbids AES anywhere in the stack" },
+    { name = "aes-gcm-siv", reason = "PQK forbids AES anywhere in the stack" },
+    { name = "aes-siv", reason = "PQK forbids AES anywhere in the stack" },
+]
