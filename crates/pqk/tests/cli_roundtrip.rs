@@ -155,10 +155,12 @@ fn keygen_encrypt_decrypt_file_and_tree() {
 fn large_multichunk_file_roundtrip() {
     let dir = tempdir().unwrap();
     let keys = dir.path().join("keys");
+    let pass_path = dir.path().join("pass");
     fs::create_dir_all(&keys).unwrap();
+    fs::write(&pass_path, "test-passphrase\n").unwrap();
 
-    let out_keygen = run_with_pass_fd(
-        &[
+    let out_keygen = Command::new(pqk_bin())
+        .args([
             "keygen",
             "--out-dir",
             keys.to_str().unwrap(),
@@ -166,9 +168,11 @@ fn large_multichunk_file_roundtrip() {
             "id",
             "--argon2-memory-kib",
             "8192",
-        ],
-        "test-passphrase",
-    );
+            "--passphrase-file",
+            pass_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run keygen");
     assert!(
         out_keygen.status.success(),
         "keygen failed: {}",
@@ -214,8 +218,8 @@ fn large_multichunk_file_roundtrip() {
     let insp_out = String::from_utf8_lossy(&insp.stdout);
     assert!(insp_out.contains(&format!("plaintext_len: {}", plain_bytes.len())));
 
-    let dec = run_with_pass_fd(
-        &[
+    let dec = Command::new(pqk_bin())
+        .args([
             "decrypt",
             "--key",
             keys.join("id.pqkkey").to_str().unwrap(),
@@ -223,9 +227,11 @@ fn large_multichunk_file_roundtrip() {
             cipher.to_str().unwrap(),
             "--out",
             out.to_str().unwrap(),
-        ],
-        "test-passphrase",
-    );
+            "--passphrase-file",
+            pass_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
     assert!(
         dec.status.success(),
         "decrypt failed: {}",
