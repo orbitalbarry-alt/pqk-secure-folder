@@ -19,7 +19,8 @@ cargo build --release -p pqk
 ```bash
 # Generate identity (writes id.pqkpub + id.pqkkey)
 printf 'test-passphrase\n' > /tmp/pqk-pass
-pqk keygen --out-dir ./keys --name id --passphrase-fd 3 3</tmp/pqk-pass
+pqk keygen --out-dir ./keys --name id --passphrase-file /tmp/pqk-pass
+# (Unix automation can instead use --passphrase-fd 3 3</tmp/pqk-pass)
 
 # Encrypt a file
 pqk encrypt --recipient ./keys/id.pqkpub --in secret.txt --out secret.txt.pqk
@@ -28,8 +29,8 @@ pqk encrypt --recipient ./keys/id.pqkpub --in secret.txt --out secret.txt.pqk
 pqk encrypt --recipient ./keys/id.pqkpub --in ./photos --out ./photos-pqk
 
 # Decrypt
-pqk decrypt --key ./keys/id.pqkkey --passphrase-fd 3 --in secret.txt.pqk --out secret-out.txt 3</tmp/pqk-pass
-pqk decrypt --key ./keys/id.pqkkey --passphrase-fd 3 --in ./photos-pqk --out ./photos-out 3</tmp/pqk-pass
+pqk decrypt --key ./keys/id.pqkkey --passphrase-file /tmp/pqk-pass --in secret.txt.pqk --out secret-out.txt
+pqk decrypt --key ./keys/id.pqkkey --passphrase-file /tmp/pqk-pass --in ./photos-pqk --out ./photos-out
 
 # Inspect (no secrets)
 pqk inspect --in secret.txt.pqk
@@ -67,9 +68,34 @@ Lock-out is permanent without passphrase + wrapped key (+ optional keyfile). Rec
 
 ```bash
 cargo test --workspace
+./scripts/check-no-aes.sh
+cargo deny check bans   # requires cargo-deny; bans the aes crate family
 ```
 
-Includes hybrid KDF vectors, AEAD/wrap round-trips, empty + multi-chunk / large-file streaming round-trips, and CLI e2e coverage.
+Includes hybrid KDF vectors, AEAD/wrap round-trips, empty + multi-chunk / large-file streaming round-trips, and CLI e2e (`crates/pqk/tests/cli_roundtrip.rs`).
+
+CI runs build/test/CLI round-trip on Linux, macOS, and Windows, plus AES bans and a short `cargo fuzz` smoke on Linux.
+
+## Fuzzing (format parsers)
+
+Parser fuzz targets live under `fuzz/` and exercise header, chunk, key-file, and manifest decode only — they must not panic on malformed input and never unwrap private keys or decrypt ciphertext.
+
+Requires nightly, a C++ toolchain (`build-essential` / `g++`), and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz).
+The repo pins a stable toolchain in `rust-toolchain.toml`, so override with `RUSTUP_TOOLCHAIN=nightly` (libFuzzer needs nightly `-Z` flags):
+
+```bash
+rustup install nightly
+cargo install cargo-fuzz
+# If link fails with missing -lstdc++, ensure libstdc++.so exists, e.g.:
+#   sudo ln -sf /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libstdc++.so
+export RUSTUP_TOOLCHAIN=nightly
+cargo fuzz run parse_cipher_header
+cargo fuzz run parse_chunk_frame
+cargo fuzz run parse_key_files
+cargo fuzz run parse_manifest
+# optional time-box, as in CI:
+cargo fuzz run parse_cipher_header -- -max_total_time=60
+```
 
 ## License
 

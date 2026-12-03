@@ -1,0 +1,43 @@
+[package]
+name = "pqk-format-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace so libFuzzer deps stay out of the main PQK workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pqk-format = { path = "../crates/pqk-format" }
+
+[[bin]]
+name = "parse_cipher_header"
+path = "fuzz_targets/parse_cipher_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_chunk_frame"
+path = "fuzz_targets/parse_chunk_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_key_files"
+path = "fuzz_targets/parse_key_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_manifest"
+path = "fuzz_targets/parse_manifest.rs"
+test = false
+doc = false
+bench = false

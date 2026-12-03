@@ -1,4 +1,5 @@
 //! End-to-end CLI: keygen → encrypt file/tree → decrypt.
+//! Uses `--passphrase-file` so the test is portable across Linux/macOS/Windows.
 
 use std::fs;
 use std::process::Command;
@@ -9,29 +10,6 @@ fn pqk_bin() -> std::path::PathBuf {
     env!("CARGO_BIN_EXE_pqk").into()
 }
 
-fn run_with_pass_fd(args: &[&str], passphrase: &str) -> std::process::Output {
-    // Pass passphrase via a pipe on an inherited FD is awkward in portable tests;
-    // write a temp file and open it as fd 3 via bash.
-    let dir = tempdir().unwrap();
-    let pass_path = dir.path().join("pass");
-    fs::write(&pass_path, passphrase).unwrap();
-    let mut cmd = String::from(pqk_bin().to_string_lossy());
-    for a in args {
-        cmd.push(' ');
-        cmd.push_str(&shell_escape(a));
-    }
-    cmd.push_str(&format!(" --passphrase-fd 3 3<{}", pass_path.display()));
-    Command::new("bash")
-        .arg("-lc")
-        .arg(&cmd)
-        .output()
-        .expect("run pqk")
-}
-
-fn shell_escape(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 #[test]
 fn keygen_encrypt_decrypt_file_and_tree() {
     let dir = tempdir().unwrap();
@@ -39,12 +17,14 @@ fn keygen_encrypt_decrypt_file_and_tree() {
     let plain = dir.path().join("plain.txt");
     let cipher = dir.path().join("plain.txt.pqk");
     let out = dir.path().join("out.txt");
+    let pass_path = dir.path().join("pass");
     fs::create_dir_all(&keys).unwrap();
     fs::write(&plain, b"hello pqk secure folder\n").unwrap();
+    fs::write(&pass_path, "test-passphrase\n").unwrap();
 
     // Faster Argon2 for tests.
-    let out_keygen = run_with_pass_fd(
-        &[
+    let out_keygen = Command::new(pqk_bin())
+        .args([
             "keygen",
             "--out-dir",
             keys.to_str().unwrap(),
@@ -54,9 +34,11 @@ fn keygen_encrypt_decrypt_file_and_tree() {
             "8192",
             "--comment",
             "test",
-        ],
-        "test-passphrase",
-    );
+            "--passphrase-file",
+            pass_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run keygen");
     assert!(
         out_keygen.status.success(),
         "keygen failed: {}",
@@ -93,8 +75,8 @@ fn keygen_encrypt_decrypt_file_and_tree() {
     let insp_out = String::from_utf8_lossy(&insp.stdout);
     assert!(insp_out.contains("cipher file"));
 
-    let dec = run_with_pass_fd(
-        &[
+    let dec = Command::new(pqk_bin())
+        .args([
             "decrypt",
             "--key",
             keys.join("id.pqkkey").to_str().unwrap(),
@@ -102,9 +84,11 @@ fn keygen_encrypt_decrypt_file_and_tree() {
             cipher.to_str().unwrap(),
             "--out",
             out.to_str().unwrap(),
-        ],
-        "test-passphrase",
-    );
+            "--passphrase-file",
+            pass_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
     assert!(
         dec.status.success(),
         "decrypt failed: {}",
@@ -141,8 +125,8 @@ fn keygen_encrypt_decrypt_file_and_tree() {
     );
     assert!(tree_enc.join("__pqk_tree__.pqk").is_file());
 
-    let tdec = run_with_pass_fd(
-        &[
+    let tdec = Command::new(pqk_bin())
+        .args([
             "decrypt",
             "--key",
             keys.join("id.pqkkey").to_str().unwrap(),
@@ -150,9 +134,11 @@ fn keygen_encrypt_decrypt_file_and_tree() {
             tree_enc.to_str().unwrap(),
             "--out",
             tree_out.to_str().unwrap(),
-        ],
-        "test-passphrase",
-    );
+            "--passphrase-file",
+            pass_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
     assert!(
         tdec.status.success(),
         "tree decrypt failed: {}",

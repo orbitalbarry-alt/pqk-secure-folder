@@ -42,14 +42,28 @@ pub fn decode_manifest(data: &[u8]) -> Result<Manifest, FormatError> {
     }
     let count = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
     let mut offset = 6;
-    let mut entries = Vec::with_capacity(count);
+    // Minimum on-wire entry size with empty path (reject huge counts before allocating).
+    const MIN_ENTRY_LEN: usize = 4 + 8 + 1 + 32 + 4 + 32;
+    let remaining = data.len().saturating_sub(offset);
+    if count
+        .checked_mul(MIN_ENTRY_LEN)
+        .map(|need| need > remaining)
+        .unwrap_or(true)
+    {
+        return Err(FormatError::Manifest("entry_count exceeds input".into()));
+    }
+    let mut entries = Vec::new();
     for _ in 0..count {
         if data.len() < offset + 4 {
             return Err(FormatError::Manifest("truncated path len".into()));
         }
         let path_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4;
-        if data.len() < offset + path_len + 8 + 1 + 32 + 4 + 32 {
+        let entry_end = offset
+            .checked_add(path_len)
+            .and_then(|n| n.checked_add(8 + 1 + 32 + 4 + 32))
+            .ok_or_else(|| FormatError::Manifest("entry length overflow".into()))?;
+        if data.len() < entry_end {
             return Err(FormatError::Manifest("truncated entry".into()));
         }
         let path = std::str::from_utf8(&data[offset..offset + path_len])
@@ -104,5 +118,13 @@ mod tests {
         let enc = encode_manifest(&m).unwrap();
         let dec = decode_manifest(&enc).unwrap();
         assert_eq!(m, dec);
+    }
+
+    #[test]
+    fn huge_entry_count_rejected_without_oom() {
+        // Regression: untrusted entry_count must not drive a huge Vec::with_capacity.
+        let mut data = vec![0u8, 0u8]; // version 0
+        data.extend_from_slice(&167_772_160u32.to_le_bytes());
+        assert!(decode_manifest(&data).is_err());
     }
 }
