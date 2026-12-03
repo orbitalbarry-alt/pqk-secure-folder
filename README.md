@@ -43,8 +43,26 @@ pqk inspect --in secret.txt.pqk
 | `pqk` | CLI (`keygen`, `encrypt`, `decrypt`, `inspect`) |
 | `pqk-crypto` | Hybrid KEM, HKDF, AEAD, Argon2id wrap, zeroize |
 | `pqk-format` | Magic/`PQKFldr0` framing, AAD, streaming, tree manifest |
+| `pqk-mount` | macOS **PQK Secure** FUSE volume via **fuse-t** (prototype) |
 
 Design docs (Project store): architecture format v0, requirements, project context.
+
+## PQK Secure mount (macOS prototype)
+
+Encrypt-on-write volume backed by an opaque `PQKVault/` on a USB stick or test directory. Requires [fuse-t](https://www.fuse-t.org/) (`brew install --cask fuse-t`). See **[docs/pqk-mount.md](docs/pqk-mount.md)** for init / unlock / lock.
+
+```bash
+export PKG_CONFIG_PATH="$(pwd)/third_party/fuse-t-pkgconfig:/Library/Application Support/fuse-t/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cargo build -p pqk-mount --release
+printf 'pass\n' > /tmp/pqk-pass
+./target/release/pqk-mount init --backing /path/to/usb-or-testdir --passphrase-file /tmp/pqk-pass
+./target/release/pqk-mount unlock --backing /path/to/usb-or-testdir --passphrase-file /tmp/pqk-pass \
+  --mountpoint /tmp/pqk-secure --background
+# write into /tmp/pqk-secure (Finder volume name: PQK Secure)
+./target/release/pqk-mount lock --mountpoint /tmp/pqk-secure
+```
+
+The wrapped `.pqkkey` defaults to `~/.pqk/keys/` (off the stick).
 
 ## Backup & recovery (no escrow)
 
