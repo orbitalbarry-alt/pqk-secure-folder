@@ -81,6 +81,9 @@ jobs:
   fuzz:
     name: cargo-fuzz smoke (linux)
     runs-on: ubuntu-latest
+    # Override repo rust-toolchain.toml (stable pin); libFuzzer needs nightly -Z flags.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
       - name: install C++ toolchain (libFuzzer)
@@ -105,4 +108,5 @@ jobs:
         run: cargo fuzz run parse_key_files -- -max_total_time=20 -max_len=8192
       - name: fuzz parse_manifest
         run: cargo fuzz run parse_manifest -- -max_total_time=20 -max_len=8192
+
 
