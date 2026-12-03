@@ -164,3 +164,86 @@ fn keygen_encrypt_decrypt_file_and_tree() {
         b"bbb".to_vec()
     );
 }
+
+#[test]
+fn large_multichunk_file_roundtrip() {
+    let dir = tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    fs::create_dir_all(&keys).unwrap();
+
+    let out_keygen = run_with_pass_fd(
+        &[
+            "keygen",
+            "--out-dir",
+            keys.to_str().unwrap(),
+            "--name",
+            "id",
+            "--argon2-memory-kib",
+            "8192",
+        ],
+        "test-passphrase",
+    );
+    assert!(
+        out_keygen.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&out_keygen.stderr)
+    );
+
+    // Three full 64 KiB chunks + a short tail.
+    let chunk = 64 * 1024usize;
+    let mut plain_bytes = vec![0u8; chunk * 3 + 77];
+    for (i, b) in plain_bytes.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let plain = dir.path().join("big.bin");
+    let cipher = dir.path().join("big.bin.pqk");
+    let out = dir.path().join("big.out");
+    fs::write(&plain, &plain_bytes).unwrap();
+
+    let enc = Command::new(pqk_bin())
+        .args([
+            "encrypt",
+            "--recipient",
+            keys.join("id.pqkpub").to_str().unwrap(),
+            "--in",
+            plain.to_str().unwrap(),
+            "--out",
+            cipher.to_str().unwrap(),
+            "--chunk-size",
+            &(chunk.to_string()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        enc.status.success(),
+        "encrypt failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+
+    let insp = Command::new(pqk_bin())
+        .args(["inspect", "--in", cipher.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_out = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_out.contains(&format!("plaintext_len: {}", plain_bytes.len())));
+
+    let dec = run_with_pass_fd(
+        &[
+            "decrypt",
+            "--key",
+            keys.join("id.pqkkey").to_str().unwrap(),
+            "--in",
+            cipher.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        "test-passphrase",
+    );
+    assert!(
+        dec.status.success(),
+        "decrypt failed: {}",
+        String::from_utf8_lossy(&dec.stderr)
+    );
+    assert_eq!(fs::read(&out).unwrap(), plain_bytes);
+}

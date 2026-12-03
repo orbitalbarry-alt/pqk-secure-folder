@@ -1,14 +1,14 @@
 //! Directory tree encrypt/decrypt with encrypted manifest.
 
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pqk_crypto::{PrivateIdentity, PublicIdentity};
 use pqk_format::{
-    decode_manifest, encode_manifest, header_fingerprint, inspect_path, DecryptOptions,
-    EncryptOptions, Manifest, ManifestEntry, ObjectType, TREE_MANIFEST_NAME,
+    decode_manifest, encode_manifest, inspect_path, DecryptOptions, EncryptOptions, Manifest,
+    ManifestEntry, ObjectType, TREE_MANIFEST_NAME,
 };
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
@@ -55,6 +55,42 @@ fn walk(_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Reader adapter that updates a SHA-256 hasher as bytes are pulled for encryption.
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Writer adapter that updates a SHA-256 hasher as plaintext is decrypted out.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn encrypt_tree(
     rng: &mut impl CryptoRngCore,
     recipient: &PublicIdentity,
@@ -83,14 +119,14 @@ pub fn encrypt_tree(
         refuse_overwrite(&out_path, force)?;
         ensure_parent(&out_path)?;
 
-        let plaintext = fs::read(file).with_context(|| format!("read {}", file.display()))?;
-        let content_hash = {
-            let d = Sha256::digest(&plaintext);
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&d);
-            h
+        let file_size = fs::metadata(file)
+            .with_context(|| format!("stat {}", file.display()))?
+            .len();
+        let infile = File::open(file).with_context(|| format!("open {}", file.display()))?;
+        let mut hashing = HashingReader {
+            inner: infile,
+            hasher: Sha256::new(),
         };
-        let file_size = plaintext.len() as u64;
 
         let mut outfile =
             File::create(&out_path).with_context(|| format!("create {}", out_path.display()))?;
@@ -102,11 +138,16 @@ pub fn encrypt_tree(
         let hdr_fp = pqk_format::encrypt_reader_to_writer(
             rng,
             recipient,
-            &mut Cursor::new(plaintext),
+            &mut hashing,
             &mut outfile,
+            file_size,
             &opts,
         )
         .map_err(exit::from_format)?;
+
+        let digest = hashing.hasher.finalize();
+        let mut content_hash = [0u8; 32];
+        content_hash.copy_from_slice(&digest);
 
         entries.push(ManifestEntry {
             path: rel,
@@ -128,11 +169,14 @@ pub fn encrypt_tree(
         chunk_size,
         path_aad: TREE_MANIFEST_NAME.to_string(),
     };
+    // Manifests are typically small; Cursor + known length still streams by chunk.
+    let manifest_len = manifest_bytes.len() as u64;
     pqk_format::encrypt_reader_to_writer(
         rng,
         recipient,
         &mut Cursor::new(manifest_bytes),
         &mut mf,
+        manifest_len,
         &opts,
     )
     .map_err(exit::from_format)?;
@@ -200,38 +244,35 @@ pub fn decrypt_tree(
 
         let mut infile =
             File::open(&member_path).with_context(|| format!("open {}", member_path.display()))?;
-        let mut outfile =
+        let outfile =
             File::create(&out_path).with_context(|| format!("create {}", out_path.display()))?;
-        let mut hasher = Sha256::new();
-        // Decrypt to memory for hash check on moderate files; stream via tee.
-        let mut buf = Vec::new();
-        pqk_format::decrypt_reader_to_writer(
+        let mut hashing = HashingWriter {
+            inner: outfile,
+            hasher: Sha256::new(),
+        };
+        let (header, _) = pqk_format::decrypt_reader_to_writer(
             identity,
             fingerprint,
             &mut infile,
-            &mut buf,
+            &mut hashing,
             &DecryptOptions {
                 expect_object: Some(ObjectType::CipherFile),
             },
         )
         .map_err(exit::from_format)?;
-        if buf.len() as u64 != entry.file_size {
+        if header.plaintext_len != entry.file_size {
             return Err(exit::crypto(anyhow::anyhow!(
                 "size mismatch for {rel}: got {} expected {}",
-                buf.len(),
+                header.plaintext_len,
                 entry.file_size
             )));
         }
-        hasher.update(&buf);
-        let digest = hasher.finalize();
+        let digest = hashing.hasher.finalize();
         if digest.as_slice() != entry.content_hash {
             return Err(exit::crypto(anyhow::anyhow!(
                 "content hash mismatch for {rel}"
             )));
         }
-        // Confirm member header fingerprint from decrypt path as well
-        let _ = header_fingerprint;
-        outfile.write_all(&buf)?;
         eprintln!("decrypted [{}/{}] {rel}", i + 1, total);
     }
 

@@ -24,6 +24,6 @@ pub use keys::{
 };
 pub use manifest::{decode_manifest, encode_manifest, Manifest, ManifestEntry};
 pub use stream::{
-    decrypt_reader_to_writer, encrypt_reader_to_writer, inspect_path, DecryptOptions,
-    EncryptOptions, InspectInfo,
+    decrypt_reader_to_writer, encrypt_reader_to_writer, encrypt_seekable_to_writer, inspect_path,
+    DecryptOptions, EncryptOptions, InspectInfo,
 };
