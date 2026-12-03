@@ -74,7 +74,11 @@ pub fn decode_public_key(data: &[u8]) -> Result<PublicKeyFile, FormatError> {
     }
     let comment_len = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
     offset += 2;
-    if data.len() < offset + comment_len + 2 {
+    let after_comment = offset
+        .checked_add(comment_len)
+        .and_then(|n| n.checked_add(2))
+        .ok_or_else(|| FormatError::InvalidHeader("comment length overflow".into()))?;
+    if data.len() < after_comment {
         return Err(FormatError::InvalidHeader("truncated comment body".into()));
     }
     let comment = std::str::from_utf8(&data[offset..offset + comment_len])
@@ -83,7 +87,12 @@ pub fn decode_public_key(data: &[u8]) -> Result<PublicKeyFile, FormatError> {
     offset += comment_len;
     let ek_len = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
     offset += 2;
-    if ek_len != MLKEM_EK_LEN || data.len() < offset + ek_len + X25519_LEN + 32 {
+    let after_keys = offset
+        .checked_add(ek_len)
+        .and_then(|n| n.checked_add(X25519_LEN))
+        .and_then(|n| n.checked_add(32))
+        .ok_or_else(|| FormatError::InvalidHeader("ek/pk length overflow".into()))?;
+    if ek_len != MLKEM_EK_LEN || data.len() < after_keys {
         return Err(FormatError::InvalidHeader("ek/pk truncated".into()));
     }
     let ek_kem = data[offset..offset + ek_len].to_vec();
@@ -180,7 +189,11 @@ pub fn decode_wrapped_key(data: &[u8]) -> Result<(WrappedKeyFile, Vec<u8>), Form
     offset += 4;
     let salt_len = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
     offset += 2;
-    if data.len() < offset + salt_len + 12 + 4 + 32 {
+    let after_salt_nonce = offset
+        .checked_add(salt_len)
+        .and_then(|n| n.checked_add(12 + 4 + 32))
+        .ok_or_else(|| FormatError::InvalidHeader("salt length overflow".into()))?;
+    if data.len() < after_salt_nonce {
         return Err(FormatError::InvalidHeader("truncated salt/nonce".into()));
     }
     let salt = data[offset..offset + salt_len].to_vec();
@@ -192,7 +205,11 @@ pub fn decode_wrapped_key(data: &[u8]) -> Result<(WrappedKeyFile, Vec<u8>), Form
     let aad = data[..offset].to_vec();
     let ct_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
     offset += 4;
-    if data.len() < offset + ct_len + 32 {
+    let after_ct = offset
+        .checked_add(ct_len)
+        .and_then(|n| n.checked_add(32))
+        .ok_or_else(|| FormatError::InvalidHeader("ciphertext length overflow".into()))?;
+    if data.len() < after_ct {
         return Err(FormatError::InvalidHeader("truncated ciphertext".into()));
     }
     let ciphertext = data[offset..offset + ct_len].to_vec();

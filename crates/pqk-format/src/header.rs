@@ -146,15 +146,24 @@ pub fn decode_cipher_header_prefix(data: &[u8]) -> Result<(CipherHeader, usize),
         return Err(FormatError::InvalidHeader("reserved0 must be 0".into()));
     }
     let ext_len = u32::from_le_bytes(data[54..58].try_into().unwrap()) as usize;
-    let mut offset = 58 + ext_len;
-    if data.len() < offset + 4 {
+    let mut offset = 58usize
+        .checked_add(ext_len)
+        .ok_or_else(|| FormatError::InvalidHeader("header_extensions_len overflow".into()))?;
+    let capsule_hdr_end = offset
+        .checked_add(4)
+        .ok_or_else(|| FormatError::InvalidHeader("capsule header overflow".into()))?;
+    if data.len() < capsule_hdr_end {
         return Err(FormatError::InvalidHeader("truncated capsule".into()));
     }
     let capsule_version = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap());
     offset += 2;
     let kem_ct_len = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
     offset += 2;
-    if data.len() < offset + kem_ct_len + 32 {
+    let after_kem = offset
+        .checked_add(kem_ct_len)
+        .and_then(|n| n.checked_add(32))
+        .ok_or_else(|| FormatError::InvalidHeader("kem ct length overflow".into()))?;
+    if data.len() < after_kem {
         return Err(FormatError::InvalidHeader("truncated kem ct".into()));
     }
     let ct_kem = data[offset..offset + kem_ct_len].to_vec();
@@ -163,7 +172,10 @@ pub fn decode_cipher_header_prefix(data: &[u8]) -> Result<(CipherHeader, usize),
     eph_pk.copy_from_slice(&data[offset..offset + 32]);
     offset += 32;
 
-    if data.len() < offset + 4 + 8 + 4 {
+    let content_end = offset
+        .checked_add(4 + 8 + 4)
+        .ok_or_else(|| FormatError::InvalidHeader("content params overflow".into()))?;
+    if data.len() < content_end {
         return Err(FormatError::InvalidHeader(
             "truncated content params".into(),
         ));
@@ -174,11 +186,14 @@ pub fn decode_cipher_header_prefix(data: &[u8]) -> Result<(CipherHeader, usize),
     offset += 8;
     let path_aad_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
     offset += 4;
-    if data.len() < offset + path_aad_len {
+    let path_end = offset
+        .checked_add(path_aad_len)
+        .ok_or_else(|| FormatError::InvalidHeader("path_aad length overflow".into()))?;
+    if data.len() < path_end {
         return Err(FormatError::InvalidHeader("truncated path_aad".into()));
     }
     let path_aad = data[offset..offset + path_aad_len].to_vec();
-    offset += path_aad_len;
+    offset = path_end;
 
     if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
         return Err(FormatError::InvalidHeader("chunk_size out of range".into()));
@@ -254,4 +269,17 @@ pub fn read_cipher_header<R: std::io::Read>(
         ));
     }
     Ok((header, header_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_inputs_do_not_panic() {
+        let samples: &[&[u8]] = &[&[], &[0u8; 57], b"PQKFldr0", &[0xff; 128]];
+        for s in samples {
+            let _ = decode_cipher_header_prefix(s);
+        }
+    }
 }

@@ -2,35 +2,119 @@ name: ci
 
 on:
   push:
-    branches: [main, "cursor/**"]
+    branches: [main]
   pull_request:
     branches: [main]
 
+# One in-flight run per PR/ref so push+PR (or force-pushes) do not stack macOS queue slots.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
-  test:
+  lint:
+    name: lint (fmt + clippy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: test
+
+  aes-ban:
+    name: aes ban (deny + check-no-aes)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: check-no-aes.sh
+        run: ./scripts/check-no-aes.sh
+      - name: install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: cargo deny check bans
+        run: cargo deny check bans
+
+  test:
+    name: build + test + CLI round-trip (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux + Windows cover the portable CLI requirement.
+        # macOS GitHub-hosted jobs for this repo are cancelled before runner
+        # assignment (queued then cancelled / immediate cancel); omit until stable.
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: build
+        run: cargo build --workspace --release
+      - name: test (unit + integration / CLI round-trip)
         run: cargo test --workspace
-      - name: deny aes
+      - name: CLI round-trip smoke (release binary)
+        shell: bash
         run: |
-          if cargo tree -i aes 2>/dev/null | grep -q aes; then
-            echo "AES crate found in dependency graph" >&2
-            cargo tree -i aes
-            exit 1
+          set -euo pipefail
+          BIN=./target/release/pqk
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN=./target/release/pqk.exe
           fi
-          echo "No aes crate in dependency graph"
-      - name: cargo-deny (optional)
-        continue-on-error: true
+          WORK=$(mktemp -d 2>/dev/null || mktemp -d -t pqk-ci)
+          printf 'ci-passphrase\n' > "$WORK/pass"
+          "$BIN" keygen --out-dir "$WORK/keys" --name id \
+            --passphrase-file "$WORK/pass" --argon2-memory-kib 8192
+          printf 'hello from ci\n' > "$WORK/plain.txt"
+          "$BIN" encrypt --recipient "$WORK/keys/id.pqkpub" \
+            --in "$WORK/plain.txt" --out "$WORK/plain.txt.pqk" --chunk-size 64
+          "$BIN" inspect --in "$WORK/plain.txt.pqk"
+          "$BIN" decrypt --key "$WORK/keys/id.pqkkey" \
+            --passphrase-file "$WORK/pass" \
+            --in "$WORK/plain.txt.pqk" --out "$WORK/out.txt"
+          cmp "$WORK/plain.txt" "$WORK/out.txt"
+          echo "CLI round-trip OK on ${{ matrix.os }}"
+
+  fuzz:
+    name: cargo-fuzz smoke (linux)
+    runs-on: ubuntu-latest
+    # Override repo rust-toolchain.toml (stable pin); libFuzzer needs nightly -Z flags.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+      - name: install C++ toolchain (libFuzzer)
         run: |
-          cargo install cargo-deny --locked || true
-          cargo deny check bans || true
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+          # rust-lld looks in /usr/lib/x86_64-linux-gnu for -lstdc++
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libstdc++.so ]; then
+            sudo ln -sf /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libstdc++.so
+          fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview
+      - name: install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: fuzz parse_cipher_header
+        run: cargo fuzz run parse_cipher_header -- -max_total_time=30 -max_len=8192
+      - name: fuzz parse_chunk_frame
+        run: cargo fuzz run parse_chunk_frame -- -max_total_time=20 -max_len=8192
+      - name: fuzz parse_key_files
+        run: cargo fuzz run parse_key_files -- -max_total_time=20 -max_len=8192
+      - name: fuzz parse_manifest
+        run: cargo fuzz run parse_manifest -- -max_total_time=20 -max_len=8192
+
+

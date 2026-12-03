@@ -26,7 +26,7 @@ use rand_core::RngCore;
 use zeroize::Zeroize;
 
 use crate::exit::extract_exit_code;
-use crate::passphrase::{read_passphrase, read_passphrase_confirmed};
+use crate::passphrase::{read_passphrase, read_passphrase_confirmed, PassphraseSource};
 use crate::paths::{ensure_parent, refuse_overwrite};
 use crate::tree::{decrypt_tree, encrypt_tree};
 
@@ -51,9 +51,12 @@ enum Commands {
         /// Basename for key files (default: id)
         #[arg(long, default_value = "id")]
         name: String,
-        /// Read passphrase from FD (preferred for automation)
+        /// Read passphrase from FD (Unix automation)
         #[arg(long)]
         passphrase_fd: Option<i32>,
+        /// Read passphrase from a file (portable automation / CI)
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         /// Optional keyfile second factor
         #[arg(long)]
         keyfile: Option<PathBuf>,
@@ -93,6 +96,8 @@ enum Commands {
         #[arg(long)]
         passphrase_fd: Option<i32>,
         #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long)]
         keyfile: Option<PathBuf>,
         #[arg(long)]
         r#in: PathBuf,
@@ -129,6 +134,7 @@ fn run() -> Result<()> {
             out_dir,
             name,
             passphrase_fd,
+            passphrase_file,
             keyfile,
             argon2_memory_kib,
             force,
@@ -136,7 +142,7 @@ fn run() -> Result<()> {
         } => cmd_keygen(
             &out_dir,
             &name,
-            passphrase_fd,
+            resolve_passphrase_source(passphrase_fd, passphrase_file.as_deref())?,
             keyfile.as_deref(),
             argon2_memory_kib,
             force,
@@ -152,6 +158,7 @@ fn run() -> Result<()> {
         Commands::Decrypt {
             key,
             passphrase_fd,
+            passphrase_file,
             keyfile,
             r#in,
             out,
@@ -159,7 +166,7 @@ fn run() -> Result<()> {
             force,
         } => cmd_decrypt(
             &key,
-            passphrase_fd,
+            resolve_passphrase_source(passphrase_fd, passphrase_file.as_deref())?,
             keyfile.as_deref(),
             &r#in,
             &out,
@@ -170,10 +177,24 @@ fn run() -> Result<()> {
     }
 }
 
+fn resolve_passphrase_source(
+    passphrase_fd: Option<i32>,
+    passphrase_file: Option<&Path>,
+) -> Result<Option<PassphraseSource<'_>>> {
+    match (passphrase_fd, passphrase_file) {
+        (Some(_), Some(_)) => Err(exit::usage(anyhow::anyhow!(
+            "pass --passphrase-fd or --passphrase-file, not both"
+        ))),
+        (Some(fd), None) => Ok(Some(PassphraseSource::Fd(fd))),
+        (None, Some(path)) => Ok(Some(PassphraseSource::File(path))),
+        (None, None) => Ok(None),
+    }
+}
+
 fn cmd_keygen(
     out_dir: &Path,
     name: &str,
-    passphrase_fd: Option<i32>,
+    passphrase_source: Option<PassphraseSource<'_>>,
     keyfile: Option<&Path>,
     argon2_memory_kib: u32,
     force: bool,
@@ -185,7 +206,7 @@ fn cmd_keygen(
     refuse_overwrite(&pub_path, force)?;
     refuse_overwrite(&key_path, force)?;
 
-    let mut passphrase = read_passphrase_confirmed(passphrase_fd)?;
+    let mut passphrase = read_passphrase_confirmed(passphrase_source)?;
     let keyfile_bytes = match keyfile {
         Some(p) => Some(fs::read(p).with_context(|| format!("read keyfile {}", p.display()))?),
         None => None,
@@ -306,12 +327,12 @@ fn cmd_encrypt(
 
 fn load_private(
     key_path: &Path,
-    passphrase_fd: Option<i32>,
+    passphrase_source: Option<PassphraseSource<'_>>,
     keyfile: Option<&Path>,
 ) -> Result<(pqk_crypto::PrivateIdentity, [u8; 32])> {
     let bytes = fs::read(key_path).with_context(|| format!("read key {}", key_path.display()))?;
     let (wrapped, aad) = decode_wrapped_key(&bytes).map_err(exit::from_format)?;
-    let mut passphrase = read_passphrase(passphrase_fd)?;
+    let mut passphrase = read_passphrase(passphrase_source)?;
     let keyfile_bytes = match keyfile {
         Some(p) => Some(fs::read(p).with_context(|| format!("read keyfile {}", p.display()))?),
         None => None,
@@ -338,14 +359,14 @@ fn load_private(
 
 fn cmd_decrypt(
     key: &Path,
-    passphrase_fd: Option<i32>,
+    passphrase_source: Option<PassphraseSource<'_>>,
     keyfile: Option<&Path>,
     input: &Path,
     output: &Path,
     strict: bool,
     force: bool,
 ) -> Result<()> {
-    let (private, fingerprint) = load_private(key, passphrase_fd, keyfile)?;
+    let (private, fingerprint) = load_private(key, passphrase_source, keyfile)?;
 
     if input.is_dir() {
         decrypt_tree(&private, &fingerprint, input, output, strict, force)?;

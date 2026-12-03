@@ -5,6 +5,7 @@ members = [
     "crates/pqk-crypto",
     "crates/pqk-format",
 ]
+exclude = ["fuzz"]
 default-members = ["crates/pqk"]
 
 [workspace.package]

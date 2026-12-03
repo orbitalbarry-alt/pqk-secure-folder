@@ -39,7 +39,9 @@ pub fn decode_chunk_frame(data: &[u8]) -> Result<(ChunkFrame, usize), FormatErro
             "ct_len must equal pt_len + 16".into(),
         ));
     }
-    let total = 12 + ct_len as usize;
+    let total = 12usize
+        .checked_add(ct_len as usize)
+        .ok_or_else(|| FormatError::InvalidChunk("ct_len overflow".into()))?;
     if data.len() < total {
         return Err(FormatError::InvalidChunk("truncated frame body".into()));
     }
@@ -79,4 +81,23 @@ pub fn read_chunk_frame<R: std::io::Read>(
         pt_len,
         body,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_inputs_do_not_panic() {
+        // Mirror of cargo-fuzz parse_chunk_frame: Result only, never panic.
+        let samples: &[&[u8]] = &[
+            &[],
+            &[0u8; 11],
+            &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], // ct_len != pt_len+16
+            &[0xff; 64],
+        ];
+        for s in samples {
+            let _ = decode_chunk_frame(s);
+        }
+    }
 }

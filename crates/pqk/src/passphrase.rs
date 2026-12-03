@@ -1,20 +1,28 @@
-//! Passphrase input (TTY or FD).
+//! Passphrase input (TTY, FD, or file).
 
 use std::io::{self, BufRead, Read};
-use std::os::fd::FromRawFd;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use zeroize::Zeroize;
 
 use crate::exit;
 
-pub fn read_passphrase(passphrase_fd: Option<i32>) -> Result<Vec<u8>> {
-    if let Some(fd) = passphrase_fd {
-        return read_from_fd(fd);
+#[derive(Clone, Copy, Debug)]
+pub enum PassphraseSource<'a> {
+    Fd(i32),
+    File(&'a Path),
+}
+
+pub fn read_passphrase(source: Option<PassphraseSource<'_>>) -> Result<Vec<u8>> {
+    match source {
+        Some(PassphraseSource::Fd(fd)) => return read_from_fd(fd),
+        Some(PassphraseSource::File(path)) => return read_from_file(path),
+        None => {}
     }
     if !io::stderr().is_terminal() {
         return Err(exit::usage(anyhow::anyhow!(
-            "no TTY for passphrase prompt; pass --passphrase-fd"
+            "no TTY for passphrase prompt; pass --passphrase-fd or --passphrase-file"
         )));
     }
     eprint!("passphrase: ");
@@ -28,9 +36,9 @@ pub fn read_passphrase(passphrase_fd: Option<i32>) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-pub fn read_passphrase_confirmed(passphrase_fd: Option<i32>) -> Result<Vec<u8>> {
-    if passphrase_fd.is_some() {
-        return read_passphrase(passphrase_fd);
+pub fn read_passphrase_confirmed(source: Option<PassphraseSource<'_>>) -> Result<Vec<u8>> {
+    if source.is_some() {
+        return read_passphrase(source);
     }
     let mut a = read_passphrase(None)?;
     eprint!("confirm passphrase: ");
@@ -47,20 +55,39 @@ pub fn read_passphrase_confirmed(passphrase_fd: Option<i32>) -> Result<Vec<u8>> 
     Ok(a)
 }
 
-fn read_from_fd(fd: i32) -> Result<Vec<u8>> {
-    // Safety: caller provides an open FD for passphrase bytes.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).context("read passphrase-fd")?;
+fn normalize_passphrase_bytes(mut buf: Vec<u8>) -> Result<Vec<u8>> {
     while matches!(buf.last().copied(), Some(b'\n' | b'\r')) {
         buf.pop();
     }
     if buf.is_empty() {
-        return Err(exit::usage(anyhow::anyhow!("empty passphrase from fd")));
+        return Err(exit::usage(anyhow::anyhow!("empty passphrase")));
     }
+    Ok(buf)
+}
+
+fn read_from_file(path: &Path) -> Result<Vec<u8>> {
+    let buf =
+        std::fs::read(path).with_context(|| format!("read passphrase file {}", path.display()))?;
+    normalize_passphrase_bytes(buf)
+}
+
+#[cfg(unix)]
+fn read_from_fd(fd: i32) -> Result<Vec<u8>> {
+    use std::os::fd::FromRawFd;
+    // Safety: caller provides an open FD for passphrase bytes.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).context("read passphrase-fd")?;
     // Avoid closing inherited FDs used by tests/automation.
     std::mem::forget(file);
-    Ok(buf)
+    normalize_passphrase_bytes(buf)
+}
+
+#[cfg(not(unix))]
+fn read_from_fd(_fd: i32) -> Result<Vec<u8>> {
+    Err(exit::usage(anyhow::anyhow!(
+        "--passphrase-fd is only supported on Unix; use --passphrase-file"
+    )))
 }
 
 fn read_tty_secret() -> Result<Vec<u8>> {
