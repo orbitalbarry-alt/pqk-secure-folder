@@ -61,6 +61,7 @@ Lock-out is permanent without passphrase + wrapped key (+ optional keyfile). Rec
 - Symlinks are refused by default during tree encrypt.
 - Overwrite requires `--force`.
 - Format version / algorithm IDs are fail-closed.
+- Encrypt/decrypt stream with **chunk-sized buffers** only (default 1 MiB). Format v0 still stores `plaintext_len` in the header; file size comes from metadata (or seek) so the whole plaintext is never buffered.
 
 ## Tests
 
@@ -68,7 +69,7 @@ Lock-out is permanent without passphrase + wrapped key (+ optional keyfile). Rec
 cargo test --workspace
 ```
 
-Includes hybrid KDF vectors, AEAD/wrap round-trips, empty + multi-chunk file round-trips, and CLI-oriented coverage via the libraries.
+Includes hybrid KDF vectors, AEAD/wrap round-trips, empty + multi-chunk / large-file streaming round-trips, and CLI e2e coverage.
 
 ## License
 

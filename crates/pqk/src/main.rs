@@ -280,6 +280,9 @@ fn cmd_encrypt(
         .unwrap_or("")
         .to_string();
 
+    let plaintext_len = fs::metadata(input)
+        .with_context(|| format!("stat {}", input.display()))?
+        .len();
     let mut infile = File::open(input).with_context(|| format!("open {}", input.display()))?;
     let mut outfile =
         File::create(output).with_context(|| format!("create {}", output.display()))?;
@@ -293,6 +296,7 @@ fn cmd_encrypt(
         &recipient.identity,
         &mut infile,
         &mut outfile,
+        plaintext_len,
         &opts,
     )
     .map_err(exit::from_format)?;
