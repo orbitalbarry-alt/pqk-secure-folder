@@ -47,9 +47,9 @@ fn run() -> anyhow::Result<()> {
     };
     use crate::passphrase::{read_passphrase, read_passphrase_confirmed};
     use crate::vault::{
-        change_passphrase, default_key_dir, init_vault, needs_user_setup, open_vault,
-        read_config, try_demo_passphrase, vault_fingerprint_hex, vault_root, write_config,
-        DEMO_PASSPHRASE, VAULT_DIR_NAME, VOLUME_NAME,
+        change_passphrase, default_key_dir, init_vault, needs_user_setup, open_vault, read_config,
+        try_demo_passphrase, vault_fingerprint_hex, vault_root, write_config, DEMO_PASSPHRASE,
+        VAULT_DIR_NAME, VOLUME_NAME,
     };
 
     #[derive(Parser, Debug)]
@@ -329,7 +329,9 @@ fn run() -> anyhow::Result<()> {
             let passphrase_file = if from_keychain {
                 let fp = vault_fingerprint_hex(&backing)?;
                 if !has_passphrase(&fp) {
-                    bail!("no keychain item for this vault — unlock with passphrase once and opt in");
+                    bail!(
+                        "no keychain item for this vault — unlock with passphrase once and opt in"
+                    );
                 }
                 authenticate_user_presence("Unlock PQK Secure")?;
                 let mut pass = load_passphrase(&fp)?;

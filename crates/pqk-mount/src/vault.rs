@@ -289,7 +289,10 @@ pub fn change_passphrase(
     config.user_setup = true;
     config.demo = false;
     write_config(&root, &config)?;
-    eprintln!("Passphrase updated for vault fingerprint {}", hex_lower(&fp));
+    eprintln!(
+        "Passphrase updated for vault fingerprint {}",
+        hex_lower(&fp)
+    );
     eprintln!("Key file: {}", key_path.display());
     Ok(())
 }
