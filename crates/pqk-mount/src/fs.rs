@@ -251,14 +251,23 @@ impl Filesystem for PqkFs {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        reply.statfs(1_048_576, 1_048_576, 1_048_576, 1_000_000, 1_000_000, 4096, 255, 4096);
+        reply.statfs(
+            1_048_576, 1_048_576, 1_048_576, 1_000_000, 1_000_000, 4096, 255, 4096,
+        );
     }
 
     fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
         reply.ok();
     }
 
-    fn getxattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, _size: u32, reply: ReplyXattr) {
+    fn getxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _size: u32,
+        reply: ReplyXattr,
+    ) {
         reply.error(Errno::ENOATTR);
     }
 
@@ -776,7 +785,9 @@ impl Filesystem for PqkFs {
         node.rel = new_rel;
         node.mtime = now_secs();
         inner.children.remove(&(parent, name.to_string()));
-        inner.children.insert((newparent, newname.to_string()), old_ino);
+        inner
+            .children
+            .insert((newparent, newname.to_string()), old_ino);
         inner.nodes.insert(old_ino, node);
         if let Err(e) = persist_map(&mut inner) {
             reply.error(e);

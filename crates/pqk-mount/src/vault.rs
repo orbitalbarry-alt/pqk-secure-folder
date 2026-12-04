@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use pqk_crypto::{
     decode_private_blob, encode_private_blob, generate_identity, unwrap_private_blob,
-    wrap_private_blob_with_salt_nonce, Argon2Params, PrivateIdentity, PublicIdentity, SALT_LEN,
-    DEFAULT_ARGON2_MEMORY_KIB,
+    wrap_private_blob_with_salt_nonce, Argon2Params, PrivateIdentity, PublicIdentity,
+    DEFAULT_ARGON2_MEMORY_KIB, SALT_LEN,
 };
 use pqk_format::{
     build_wrapped_key_file, decode_public_key, decode_wrapped_key, decrypt_reader_to_writer,
@@ -223,10 +223,17 @@ fn load_private_from_path(key_path: &Path, passphrase: &[u8]) -> Result<PrivateI
     decode_private_blob(&blob).map_err(|e| anyhow::anyhow!("private blob: {e}"))
 }
 
-pub fn open_vault(backing: &Path, passphrase: &[u8], key_override: Option<&Path>) -> Result<OpenVault> {
+pub fn open_vault(
+    backing: &Path,
+    passphrase: &[u8],
+    key_override: Option<&Path>,
+) -> Result<OpenVault> {
     let root = vault_root(backing);
     if !root.is_dir() {
-        bail!("no PQKVault at {} — run `pqk-mount init` first", root.display());
+        bail!(
+            "no PQKVault at {} — run `pqk-mount init` first",
+            root.display()
+        );
     }
     let cfg_bytes = fs::read(root.join("vault.cfg.json")).context("read vault.cfg.json")?;
     let config: VaultConfig = serde_json::from_slice(&cfg_bytes)?;
