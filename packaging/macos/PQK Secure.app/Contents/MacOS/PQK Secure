@@ -7,7 +7,9 @@ CONTENTS_DIR="$(cd "$MACOS_DIR/.." && pwd)"
 APP_DIR="$(cd "$CONTENTS_DIR/.." && pwd)"
 VOLUME_ROOT="$(cd "$APP_DIR/.." && pwd)"
 BIN="$CONTENTS_DIR/Resources/pqk-mount"
-WATCHER="$CONTENTS_DIR/Resources/eject-watch.sh"
+SESSION_WATCH="$CONTENTS_DIR/Resources/session-watch.sh"
+# Keep legacy name as fallback
+EJECT_WATCH="$CONTENTS_DIR/Resources/eject-watch.sh"
 if [[ -d "$VOLUME_ROOT/.PQKVault" ]]; then
   VAULT="$VOLUME_ROOT/.PQKVault"
 else
@@ -16,7 +18,9 @@ fi
 MOUNTPOINT="${HOME}/pqk-secure"
 HOLD_FILE="$VAULT/.pqk-session-hold"
 TITLE="PQK Secure"
-WATCH_PID_FILE="${TMPDIR:-/tmp}/pqk-eject-watch.pid"
+WATCH_PID_FILE="${TMPDIR:-/tmp}/pqk-session-watch.pid"
+IDLE_CONF="${HOME}/.pqk/idle-seconds"
+ACTIVITY_FILE="${TMPDIR:-/tmp}/pqk-activity.${USER}.stamp"
 
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH:-}"
 
@@ -72,46 +76,95 @@ is_mounted() {
   mount | grep -F " on ${MOUNTPOINT} " >/dev/null 2>&1
 }
 
-stop_eject_watch() {
+default_idle_seconds() {
+  if [[ -n "${PQK_IDLE_SECONDS:-}" ]]; then
+    echo "$PQK_IDLE_SECONDS"
+    return
+  fi
+  if [[ -f "$IDLE_CONF" ]]; then
+    local v
+    v="$(tr -dc '0-9' <"$IDLE_CONF" | head -c 8)"
+    if [[ -n "$v" && "$v" -ge 30 ]]; then
+      echo "$v"
+      return
+    fi
+  fi
+  echo 600
+}
+
+ask_idle_seconds() {
+  local cur="$1"
+  local mins=$((cur / 60))
+  [[ "$mins" -lt 1 ]] && mins=1
+  local ans
+  ans="$(osascript <<APPLESCRIPT || true
+set r to display dialog "Auto-lock after how many minutes of idle?
+
+Also locks on Mac sleep / screen lock, and if the USB is ejected.
+Mount activity resets the idle timer when feasible.
+
+Default: ${mins} minutes" default answer "${mins}" buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" with title "$TITLE — idle timeout"
+text returned of r
+APPLESCRIPT
+)"
+  if [[ -z "${ans:-}" ]]; then
+    echo "$cur"
+    return
+  fi
+  ans="$(printf '%s' "$ans" | tr -dc '0-9')"
+  if [[ -z "$ans" ]]; then
+    echo "$cur"
+    return
+  fi
+  local sec=$((ans * 60))
+  if (( sec < 30 )); then sec=30; fi
+  if (( sec > 86400 )); then sec=86400; fi
+  mkdir -p "$(dirname "$IDLE_CONF")" 2>/dev/null || true
+  printf '%s\n' "$sec" >"$IDLE_CONF"
+  echo "$sec"
+}
+
+stop_session_watch() {
   if [[ -f "$WATCH_PID_FILE" ]]; then
     local pid
     pid="$(cat "$WATCH_PID_FILE" 2>/dev/null || true)"
     if [[ -n "${pid:-}" ]]; then
       kill "$pid" 2>/dev/null || true
+      # child sleep may linger
+      pkill -P "$pid" 2>/dev/null || true
     fi
     rm -f "$WATCH_PID_FILE"
   fi
+  pkill -f "session-watch.sh ${VOLUME_ROOT}" 2>/dev/null || true
+  pkill -f "eject-watch.sh ${VOLUME_ROOT}" 2>/dev/null || true
   rm -f "$HOLD_FILE" 2>/dev/null || true
 }
 
-start_eject_watch() {
-  stop_eject_watch
-  chmod +x "$WATCHER" 2>/dev/null || true
-  if [[ -x "$WATCHER" ]]; then
-    nohup "$WATCHER" "$VOLUME_ROOT" "$MOUNTPOINT" "$BIN" "$HOLD_FILE" \
+start_session_watch() {
+  local idle_sec="$1"
+  stop_session_watch
+  touch "$ACTIVITY_FILE" 2>/dev/null || true
+  chmod +x "$SESSION_WATCH" "$EJECT_WATCH" 2>/dev/null || true
+  local watcher="$SESSION_WATCH"
+  [[ -x "$watcher" ]] || watcher="$EJECT_WATCH"
+  if [[ -x "$SESSION_WATCH" ]]; then
+    nohup "$SESSION_WATCH" "$VOLUME_ROOT" "$MOUNTPOINT" "$BIN" "$HOLD_FILE" "$idle_sec" \
       >/dev/null 2>&1 &
     echo $! >"$WATCH_PID_FILE"
-  else
-    # Fallback hold without watcher script
-    (
-      exec 9>>"$HOLD_FILE" || exit 0
-      echo "pqk-hold $$" >&9 || true
-      while mount | grep -F " on ${MOUNTPOINT} " >/dev/null 2>&1; do
-        [[ -d "$VOLUME_ROOT" ]] || break
-        sleep 1
-      done
-      exec 9>&- 2>/dev/null || true
-    ) >/dev/null 2>&1 &
+  elif [[ -x "$EJECT_WATCH" ]]; then
+    nohup "$EJECT_WATCH" "$VOLUME_ROOT" "$MOUNTPOINT" "$BIN" "$HOLD_FILE" \
+      >/dev/null 2>&1 &
     echo $! >"$WATCH_PID_FILE"
   fi
 }
 
 do_lock() {
+  local quiet="${1:-}"
   ERRFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-err.XXXXXX")"
   set +e
   "$BIN" lock --mountpoint "$MOUNTPOINT" >"$ERRFILE" 2>&1
   set -e
-  stop_eject_watch
+  stop_session_watch
   if is_mounted; then
     die "Could not lock. Close Finder windows using PQK Secure and try again.
 
@@ -119,64 +172,48 @@ $(cat "$ERRFILE" 2>/dev/null || true)"
   fi
   rm -f "$ERRFILE"
   hide_internals
-  alert "Locked — safe to eject" "PQK Secure is locked.
+  if [[ "$quiet" != "quiet" ]]; then
+    alert "Locked — safe to eject" "PQK Secure is locked.
 
-You can now eject the USB from Finder (right-click the disk → Eject)."
+You can eject the USB from Finder."
+  fi
 }
 
-# Stay open while unlocked: always-visible Lock + eject guidance.
-unlocked_session() {
-  start_eject_watch
-  # Open Finder to the secure volume for convenience (non-fatal).
+# After unlock: stay working (background auto-lock). Manual Lock via reopen or button.
+begin_unlocked_work() {
+  local idle_sec
+  idle_sec="$(default_idle_seconds)"
+  idle_sec="$(ask_idle_seconds "$idle_sec")"
+
+  start_session_watch "$idle_sec"
   open "$MOUNTPOINT" 2>/dev/null || true
 
-  while is_mounted; do
-    CHOICE="$(osascript <<APPLESCRIPT || true
-set r to display dialog "PQK Secure is UNLOCKED
-
-Before you eject the USB:
-  1. Click Lock below
-  2. Then eject the USB in Finder
-
-Do not eject while unlocked — that can interrupt encryption and leave the volume messy.
+  local mins=$((idle_sec / 60))
+  CHOICE="$(osascript <<APPLESCRIPT || true
+set r to display dialog "Unlocked — keep working
 
 • Finder volume: \"PQK Secure\"
-• Folder: ${MOUNTPOINT}
-• USB: ${VOLUME_ROOT}
+• Auto-lock after ~${mins} min idle (resets when you use the Mac / files)
+• Also locks on sleep / screen lock
+• Also locks if the USB is ejected (Finder may say disk in use until then)
 
-If Finder says the disk is in use when you try to eject, come back here and Lock first." buttons {"Open in Finder", "Lock"} default button "Lock" with title "$TITLE — Lock before eject"
+Manual Lock anytime: reopen PQK Secure.app → Lock
+Next unlock: Touch ID / Keychain preferred if saved." buttons {"Lock now", "Start working"} default button "Start working" with title "$TITLE"
 button returned of r
 APPLESCRIPT
 )"
-    case "${CHOICE:-}" in
-      "Lock")
-        do_lock
-        return 0
-        ;;
-      "Open in Finder")
-        open "$MOUNTPOINT" 2>/dev/null || true
-        ;;
-      *)
-        # User closed the dialog (Escape). Re-prompt — do not silently quit unlocked.
-        CHOICE2="$(confirm_btn "$TITLE" "PQK Secure is still unlocked.
-
-Lock before ejecting the USB.
-Quit without locking leaves the volume unlocked until you open this app again." "Keep unlocked" "Lock now")"
-        if [[ "${CHOICE2:-}" == "Lock now" ]]; then
-          do_lock
-          return 0
-        fi
-        ;;
-    esac
-  done
-  stop_eject_watch
+  case "${CHOICE:-}" in
+    "Lock now") do_lock ;;
+    *)
+      osascript -e 'display notification "PQK Secure unlocked — auto-locks on idle/sleep/eject. Reopen app to Lock." with title "PQK Secure"' >/dev/null 2>&1 || true
+      ;;
+  esac
 }
 
 [[ -x "$BIN" ]] || die "This PQK Secure package is incomplete (missing pqk-mount inside the app).
 
 Re-copy PQK Secure.app from a complete build."
 
-# fuse-t
 if [[ ! -e /usr/local/lib/libfuse-t.dylib && ! -d "/Library/Application Support/fuse-t" ]]; then
   CHOICE="$(osascript <<'APPLESCRIPT' || true
 set r to display dialog "fuse-t is required and is not installed on this Mac.
@@ -285,7 +322,7 @@ $(cat "$ERRFILE" 2>/dev/null || true)"
 
   CHOICE="$(confirm_btn "Save to Keychain?" "Setup complete.
 
-Save your passphrase in this Mac’s login keychain for Touch ID (or Mac password) unlock later?
+Save your passphrase in this Mac’s login keychain for Touch ID unlock later?
 
 If you skip this and forget the passphrase, data is permanently lost." "Not now" "Save for Touch ID")"
   if [[ "${CHOICE:-}" == "Save for Touch ID" ]]; then
@@ -303,7 +340,7 @@ If you skip this and forget the passphrase, data is permanently lost." "Not now"
 $(cat "$ERRFILE" 2>/dev/null || true)"
   rm -f "$ERRFILE"
 
-  unlocked_session
+  begin_unlocked_work
 }
 
 do_unlock() {
@@ -313,10 +350,11 @@ do_unlock() {
 set r to display dialog "Unlock PQK Secure on:
 ${VOLUME_ROOT}
 
-• Touch ID / Keychain — saved passphrase on this Mac
+• Touch ID / Keychain — preferred
 • Enter passphrase — type it yourself
 
-After unlock you will get a Lock screen — use it before ejecting the USB." buttons {"Cancel", "Enter passphrase", "Touch ID / Keychain"} default button "Touch ID / Keychain" cancel button "Cancel" with title "$TITLE"
+Stays unlocked while you work; auto-locks on idle / sleep / USB eject.
+Reopen this app anytime for Lock." buttons {"Cancel", "Enter passphrase", "Touch ID / Keychain"} default button "Touch ID / Keychain" cancel button "Cancel" with title "$TITLE"
 button returned of r
 APPLESCRIPT
 )"
@@ -329,7 +367,7 @@ APPLESCRIPT
     CHOICE="$(confirm_btn "$TITLE" "Unlock the encrypted store on:
 ${VOLUME_ROOT}
 
-After unlock: Lock in this app before ejecting the USB." "Cancel" "Enter passphrase")"
+Stays unlocked while you work; auto-locks on idle / sleep / eject." "Cancel" "Enter passphrase")"
     [[ "${CHOICE:-}" == "Enter passphrase" ]] || exit 0
   fi
 
@@ -360,9 +398,7 @@ $(cat "$ERRFILE" 2>/dev/null || true)"
   if [[ "$HAS_KEYCHAIN" != "yes" && "$METHOD" == "passphrase" ]]; then
     CHOICE="$(confirm_btn "Save to Keychain?" "Unlocked.
 
-Save this passphrase in your login keychain for Touch ID next time?
-
-Reminder: without passphrase or Keychain, encrypted data cannot be recovered." "Not now" "Save for Touch ID")"
+Save this passphrase for Touch ID next time?" "Not now" "Save for Touch ID")"
     if [[ "${CHOICE:-}" == "Save for Touch ID" ]]; then
       "$BIN" keychain-store --backing "$VOLUME_ROOT" --passphrase-file "$PASSFILE" >/dev/null 2>&1 || true
     fi
@@ -370,14 +406,35 @@ Reminder: without passphrase or Keychain, encrypted data cannot be recovered." "
   rm -P "$PASSFILE" 2>/dev/null || rm -f "$PASSFILE"
   trap - RETURN
 
-  unlocked_session
+  begin_unlocked_work
 }
 
 # --- Main ---
 if is_mounted; then
-  # Ensure eject hold is active even if app was reopened.
-  start_eject_watch
-  unlocked_session
+  # Ensure watcher is running; offer Lock / keep working / change idle.
+  if [[ ! -f "$WATCH_PID_FILE" ]] || ! kill -0 "$(cat "$WATCH_PID_FILE" 2>/dev/null)" 2>/dev/null; then
+    start_session_watch "$(default_idle_seconds)"
+  fi
+  CHOICE="$(osascript <<APPLESCRIPT || true
+set r to display dialog "PQK Secure is unlocked and ready for work.
+
+• Auto-lock: idle / sleep / USB eject
+• Manual Lock: button below
+• Touch ID unlock next time if Keychain was saved
+
+Idle timeout: ~$(( $(default_idle_seconds) / 60 )) minutes (change below)." buttons {"Change idle", "Keep working", "Lock"} default button "Keep working" with title "$TITLE"
+button returned of r
+APPLESCRIPT
+)"
+  case "${CHOICE:-}" in
+    "Lock") do_lock ;;
+    "Change idle")
+      IDLE="$(ask_idle_seconds "$(default_idle_seconds)")"
+      start_session_watch "$IDLE"
+      osascript -e 'display notification "Idle timeout updated; still unlocked." with title "PQK Secure"' >/dev/null 2>&1 || true
+      ;;
+    *) exit 0 ;;
+  esac
   exit 0
 fi
 
@@ -392,8 +449,8 @@ set r to display dialog "PQK Secure
 Encrypted store on:
 ${VOLUME_ROOT}
 
-Unlock to work with your files.
-Remember: Lock in this app before ejecting the USB." buttons {"Quit", "Unlock"} default button "Unlock" cancel button "Quit" with title "$TITLE"
+Unlock to work (stays unlocked; auto-locks on idle/sleep/eject).
+Touch ID preferred when Keychain is saved." buttons {"Quit", "Unlock"} default button "Unlock" cancel button "Quit" with title "$TITLE"
 button returned of r
 APPLESCRIPT
 )"
