@@ -7,13 +7,16 @@ CONTENTS_DIR="$(cd "$MACOS_DIR/.." && pwd)"
 APP_DIR="$(cd "$CONTENTS_DIR/.." && pwd)"
 VOLUME_ROOT="$(cd "$APP_DIR/.." && pwd)"
 BIN="$CONTENTS_DIR/Resources/pqk-mount"
+WATCHER="$CONTENTS_DIR/Resources/eject-watch.sh"
 if [[ -d "$VOLUME_ROOT/.PQKVault" ]]; then
   VAULT="$VOLUME_ROOT/.PQKVault"
 else
   VAULT="$VOLUME_ROOT/PQKVault"
 fi
 MOUNTPOINT="${HOME}/pqk-secure"
+HOLD_FILE="$VAULT/.pqk-session-hold"
 TITLE="PQK Secure"
+WATCH_PID_FILE="${TMPDIR:-/tmp}/pqk-eject-watch.pid"
 
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH:-}"
 
@@ -56,7 +59,6 @@ APPLESCRIPT
 }
 
 hide_internals() {
-  # Keep only the .app visible in Finder on this volume.
   chflags hidden "$VOLUME_ROOT/PQKVault" 2>/dev/null || true
   chflags hidden "$VOLUME_ROOT/.PQKVault" 2>/dev/null || true
   chflags hidden "$VOLUME_ROOT/pqk" 2>/dev/null || true
@@ -68,6 +70,106 @@ hide_internals() {
 
 is_mounted() {
   mount | grep -F " on ${MOUNTPOINT} " >/dev/null 2>&1
+}
+
+stop_eject_watch() {
+  if [[ -f "$WATCH_PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$WATCH_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "${pid:-}" ]]; then
+      kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$WATCH_PID_FILE"
+  fi
+  rm -f "$HOLD_FILE" 2>/dev/null || true
+}
+
+start_eject_watch() {
+  stop_eject_watch
+  chmod +x "$WATCHER" 2>/dev/null || true
+  if [[ -x "$WATCHER" ]]; then
+    nohup "$WATCHER" "$VOLUME_ROOT" "$MOUNTPOINT" "$BIN" "$HOLD_FILE" \
+      >/dev/null 2>&1 &
+    echo $! >"$WATCH_PID_FILE"
+  else
+    # Fallback hold without watcher script
+    (
+      exec 9>>"$HOLD_FILE" || exit 0
+      echo "pqk-hold $$" >&9 || true
+      while mount | grep -F " on ${MOUNTPOINT} " >/dev/null 2>&1; do
+        [[ -d "$VOLUME_ROOT" ]] || break
+        sleep 1
+      done
+      exec 9>&- 2>/dev/null || true
+    ) >/dev/null 2>&1 &
+    echo $! >"$WATCH_PID_FILE"
+  fi
+}
+
+do_lock() {
+  ERRFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-err.XXXXXX")"
+  set +e
+  "$BIN" lock --mountpoint "$MOUNTPOINT" >"$ERRFILE" 2>&1
+  set -e
+  stop_eject_watch
+  if is_mounted; then
+    die "Could not lock. Close Finder windows using PQK Secure and try again.
+
+$(cat "$ERRFILE" 2>/dev/null || true)"
+  fi
+  rm -f "$ERRFILE"
+  hide_internals
+  alert "Locked — safe to eject" "PQK Secure is locked.
+
+You can now eject the USB from Finder (right-click the disk → Eject)."
+}
+
+# Stay open while unlocked: always-visible Lock + eject guidance.
+unlocked_session() {
+  start_eject_watch
+  # Open Finder to the secure volume for convenience (non-fatal).
+  open "$MOUNTPOINT" 2>/dev/null || true
+
+  while is_mounted; do
+    CHOICE="$(osascript <<APPLESCRIPT || true
+set r to display dialog "PQK Secure is UNLOCKED
+
+Before you eject the USB:
+  1. Click Lock below
+  2. Then eject the USB in Finder
+
+Do not eject while unlocked — that can interrupt encryption and leave the volume messy.
+
+• Finder volume: \"PQK Secure\"
+• Folder: ${MOUNTPOINT}
+• USB: ${VOLUME_ROOT}
+
+If Finder says the disk is in use when you try to eject, come back here and Lock first." buttons {"Open in Finder", "Lock"} default button "Lock" with title "$TITLE — Lock before eject"
+button returned of r
+APPLESCRIPT
+)"
+    case "${CHOICE:-}" in
+      "Lock")
+        do_lock
+        return 0
+        ;;
+      "Open in Finder")
+        open "$MOUNTPOINT" 2>/dev/null || true
+        ;;
+      *)
+        # User closed the dialog (Escape). Re-prompt — do not silently quit unlocked.
+        CHOICE2="$(confirm_btn "$TITLE" "PQK Secure is still unlocked.
+
+Lock before ejecting the USB.
+Quit without locking leaves the volume unlocked until you open this app again." "Keep unlocked" "Lock now")"
+        if [[ "${CHOICE2:-}" == "Lock now" ]]; then
+          do_lock
+          return 0
+        fi
+        ;;
+    esac
+  done
+  stop_eject_watch
 }
 
 [[ -x "$BIN" ]] || die "This PQK Secure package is incomplete (missing pqk-mount inside the app).
@@ -100,27 +202,9 @@ hide_internals
 STATUS_JSON="$("$BIN" status --backing "$VOLUME_ROOT" 2>/dev/null || echo '{}')"
 NEEDS_SETUP="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("needs_setup") or d.get("demo") or not d.get("vault_exists") else "no")' "$STATUS_JSON" 2>/dev/null || echo yes)"
 HAS_KEYCHAIN="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("keychain") else "no")' "$STATUS_JSON" 2>/dev/null || echo no)"
-VAULT_EXISTS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("vault_exists") else "no")' "$STATUS_JSON" 2>/dev/null || echo no)"
-
-do_lock() {
-  ERRFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-err.XXXXXX")"
-  set +e
-  "$BIN" lock --mountpoint "$MOUNTPOINT" >"$ERRFILE" 2>&1
-  set -e
-  if is_mounted; then
-    die "Could not lock. Close Finder windows using PQK Secure and try again.
-
-$(cat "$ERRFILE" 2>/dev/null || true)"
-  fi
-  rm -f "$ERRFILE"
-  hide_internals
-  alert "Locked" "PQK Secure is locked.
-
-Files on this device stay encrypted. You can eject the disk from Finder."
-}
+VAULT_EXISTS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("vault_exists") else "no")' "$STATUS_JSON" 2>/dev/null || echo yes)"
 
 do_setup_and_unlock() {
-  # HARD WARNING — must acknowledge; no backdoor if passphrase is lost.
   ACK="$(osascript <<'APPLESCRIPT' || true
 set r to display dialog "CRITICAL — read carefully
 
@@ -219,14 +303,7 @@ If you skip this and forget the passphrase, data is permanently lost." "Not now"
 $(cat "$ERRFILE" 2>/dev/null || true)"
   rm -f "$ERRFILE"
 
-  CHOICE="$(confirm_btn "Unlocked" "PQK Secure is unlocked.
-
-• Finder volume: \"PQK Secure\"
-• Folder: ${MOUNTPOINT}
-
-Copy files there to encrypt them onto this device.
-Open this app again and choose Lock when finished." "Done" "Open PQK Secure")"
-  [[ "${CHOICE:-}" == "Open PQK Secure" ]] && open "$MOUNTPOINT" || true
+  unlocked_session
 }
 
 do_unlock() {
@@ -237,7 +314,9 @@ set r to display dialog "Unlock PQK Secure on:
 ${VOLUME_ROOT}
 
 • Touch ID / Keychain — saved passphrase on this Mac
-• Enter passphrase — type it yourself" buttons {"Cancel", "Enter passphrase", "Touch ID / Keychain"} default button "Touch ID / Keychain" cancel button "Cancel" with title "$TITLE"
+• Enter passphrase — type it yourself
+
+After unlock you will get a Lock screen — use it before ejecting the USB." buttons {"Cancel", "Enter passphrase", "Touch ID / Keychain"} default button "Touch ID / Keychain" cancel button "Cancel" with title "$TITLE"
 button returned of r
 APPLESCRIPT
 )"
@@ -250,7 +329,7 @@ APPLESCRIPT
     CHOICE="$(confirm_btn "$TITLE" "Unlock the encrypted store on:
 ${VOLUME_ROOT}
 
-After unlock, copy files into Finder volume \"PQK Secure\"." "Cancel" "Enter passphrase")"
+After unlock: Lock in this app before ejecting the USB." "Cancel" "Enter passphrase")"
     [[ "${CHOICE:-}" == "Enter passphrase" ]] || exit 0
   fi
 
@@ -291,30 +370,14 @@ Reminder: without passphrase or Keychain, encrypted data cannot be recovered." "
   rm -P "$PASSFILE" 2>/dev/null || rm -f "$PASSFILE"
   trap - RETURN
 
-  CHOICE="$(confirm_btn "Unlocked" "PQK Secure is unlocked.
-
-Copy files into the Finder volume \"PQK Secure\" (or ${MOUNTPOINT}).
-Open this app again to Lock when finished." "Done" "Open PQK Secure")"
-  [[ "${CHOICE:-}" == "Open PQK Secure" ]] && open "$MOUNTPOINT" || true
+  unlocked_session
 }
 
 # --- Main ---
 if is_mounted; then
-  CHOICE="$(osascript <<APPLESCRIPT || true
-set r to display dialog "PQK Secure is unlocked.
-
-Volume: ${VOLUME_ROOT}
-Mount: ${MOUNTPOINT}
-
-Copy files into Finder’s \"PQK Secure\" volume to encrypt them." buttons {"Quit", "Open in Finder", "Lock"} default button "Lock" cancel button "Quit" with title "$TITLE"
-button returned of r
-APPLESCRIPT
-)"
-  case "${CHOICE:-}" in
-    "Lock") do_lock ;;
-    "Open in Finder") open "$MOUNTPOINT" ;;
-    *) exit 0 ;;
-  esac
+  # Ensure eject hold is active even if app was reopened.
+  start_eject_watch
+  unlocked_session
   exit 0
 fi
 
@@ -329,7 +392,8 @@ set r to display dialog "PQK Secure
 Encrypted store on:
 ${VOLUME_ROOT}
 
-Unlock to work with your files, or Quit." buttons {"Quit", "Unlock"} default button "Unlock" cancel button "Quit" with title "$TITLE"
+Unlock to work with your files.
+Remember: Lock in this app before ejecting the USB." buttons {"Quit", "Unlock"} default button "Unlock" cancel button "Quit" with title "$TITLE"
 button returned of r
 APPLESCRIPT
 )"

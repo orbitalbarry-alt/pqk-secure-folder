@@ -15,6 +15,10 @@ Then remove any leftover visible helpers (`pqk/`, `*.command`, `README.txt`). Th
 
 Copy **only** `PQK Secure.app` to the blank volume root. First launch creates the vault on that volume and requires a passphrase (with an explicit permanent-loss warning).
 
+## Lock before eject
+
+After unlock the app stays on an **unlocked session** dialog with a **Lock** button and “Lock, then eject USB” guidance. A background `eject-watch.sh` holds an open file on the vault so Finder often blocks eject while unlocked.
+
 ## Layout
 
 ```text
