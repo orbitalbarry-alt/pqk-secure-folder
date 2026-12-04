@@ -74,8 +74,22 @@ BACKING/
 
 1. Install fuse-t once per Mac.
 2. Plug the stick (or choose a test backing dir with an existing `PQKVault`).
-3. `pqk-mount unlock --backing <path> --passphrase-file <file> --mountpoint /tmp/pqk-secure [--background]`
-4. Work in the mounted volume; then `pqk-mount lock --mountpoint /tmp/pqk-secure`.
+3. **First run:** `pqk-mount setup --backing <path>` (choose your own passphrase; rewraps demo keys when possible). Optionally `--save-keychain`.
+4. **Later:** `pqk-mount unlock --backing <path> --mountpoint ~/pqk-secure --from-keychain --background`  
+   or unlock with `--passphrase-file` / interactive prompt (foreground).
+5. Lock: `pqk-mount lock --mountpoint ~/pqk-secure`.
+
+On the USB stick, prefer double-click **Unlock PQK Secure.command** / **Lock PQK Secure.command** (see Project store `docs/pqk-usb-mac-guide.md`).
+
+### Status / keychain helpers
+
+```bash
+pqk-mount status --backing <path>          # JSON: needs_setup, keychain, fingerprint
+pqk-mount keychain-store --backing <path>  # save passphrase to login keychain
+pqk-mount keychain-delete --backing <path>
+```
+
+Touch ID gating uses LocalAuthentication before reading the login-keychain item.
 
 ## Notes / limits (prototype)
 

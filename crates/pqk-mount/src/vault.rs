@@ -33,7 +33,16 @@ pub struct VaultConfig {
     /// Absolute or home-relative path where `.pqkkey` lives (prefer off-stick).
     pub key_path: String,
     pub pub_name: String,
+    /// Set true after the user chooses their own passphrase (not the smoke demo).
+    #[serde(default)]
+    pub user_setup: bool,
+    /// True while the vault still uses the known smoke/demo passphrase.
+    #[serde(default)]
+    pub demo: bool,
 }
+
+/// Passphrase used by automated smoke tests. First-run setup replaces it.
+pub const DEMO_PASSPHRASE: &str = "smoke-test-passphrase";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -136,12 +145,10 @@ pub fn init_vault(
         volume_name: VOLUME_NAME.to_string(),
         key_path: key_path.display().to_string(),
         pub_name: "id.pqkpub".to_string(),
+        user_setup: true,
+        demo: false,
     };
-    fs::write(
-        root.join("vault.cfg.json"),
-        serde_json::to_vec_pretty(&config)?,
-    )
-    .context("write vault.cfg.json")?;
+    write_config(&root, &config)?;
 
     fs::write(
         root.join("README.txt"),
@@ -223,6 +230,94 @@ fn load_private_from_path(key_path: &Path, passphrase: &[u8]) -> Result<PrivateI
     decode_private_blob(&blob).map_err(|e| anyhow::anyhow!("private blob: {e}"))
 }
 
+pub fn read_config(backing: &Path) -> Result<VaultConfig> {
+    let root = vault_root(backing);
+    let cfg_bytes = fs::read(root.join("vault.cfg.json")).context("read vault.cfg.json")?;
+    Ok(serde_json::from_slice(&cfg_bytes)?)
+}
+
+pub fn write_config(root: &Path, config: &VaultConfig) -> Result<()> {
+    let mut json = serde_json::to_vec_pretty(config)?;
+    json.push(b'\n');
+    fs::write(root.join("vault.cfg.json"), json).context("write vault.cfg.json")?;
+    Ok(())
+}
+
+pub fn vault_fingerprint_hex(backing: &Path) -> Result<String> {
+    let root = vault_root(backing);
+    let config = read_config(backing)?;
+    let pub_bytes = fs::read(root.join(&config.pub_name)).context("read public key")?;
+    let public = decode_public_key(&pub_bytes)
+        .map_err(|e| anyhow::anyhow!("decode pub: {e}"))?
+        .identity;
+    Ok(hex_lower(&public.fingerprint()))
+}
+
+pub fn key_path_for(backing: &Path, key_override: Option<&Path>) -> Result<PathBuf> {
+    if let Some(k) = key_override {
+        return Ok(k.to_path_buf());
+    }
+    let config = read_config(backing)?;
+    Ok(expand_path(&config.key_path))
+}
+
+/// Rewrap the existing private key with a new passphrase (keeps vault ciphertext).
+pub fn change_passphrase(
+    backing: &Path,
+    old_passphrase: &[u8],
+    new_passphrase: &[u8],
+    key_override: Option<&Path>,
+) -> Result<()> {
+    if new_passphrase.is_empty() {
+        bail!("new passphrase must not be empty");
+    }
+    if new_passphrase == DEMO_PASSPHRASE.as_bytes() {
+        bail!("refusing to set the known demo passphrase; choose your own");
+    }
+    let root = vault_root(backing);
+    let mut config = read_config(backing)?;
+    let pub_bytes = fs::read(root.join(&config.pub_name)).context("read public key")?;
+    let public = decode_public_key(&pub_bytes)
+        .map_err(|e| anyhow::anyhow!("decode pub: {e}"))?
+        .identity;
+    let fp = public.fingerprint();
+    let key_path = key_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| expand_path(&config.key_path));
+    let private = load_private_from_path(&key_path, old_passphrase)?;
+    write_wrapped_key(&key_path, &private, &fp, new_passphrase)?;
+    config.user_setup = true;
+    config.demo = false;
+    write_config(&root, &config)?;
+    eprintln!("Passphrase updated for vault fingerprint {}", hex_lower(&fp));
+    eprintln!("Key file: {}", key_path.display());
+    Ok(())
+}
+
+/// Whether first-run setup is still required (demo vault or never user-configured).
+pub fn needs_user_setup(backing: &Path) -> Result<bool> {
+    let root = vault_root(backing);
+    if !root.is_dir() {
+        return Ok(true);
+    }
+    let config = read_config(backing)?;
+    if config.user_setup && !config.demo {
+        return Ok(false);
+    }
+    if config.demo || !config.user_setup {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Try the known demo passphrase; used only to migrate away from smoke vaults.
+pub fn try_demo_passphrase(backing: &Path, key_override: Option<&Path>) -> bool {
+    let Ok(key_path) = key_path_for(backing, key_override) else {
+        return false;
+    };
+    load_private_from_path(&key_path, DEMO_PASSPHRASE.as_bytes()).is_ok()
+}
+
 pub fn open_vault(
     backing: &Path,
     passphrase: &[u8],
@@ -235,8 +330,7 @@ pub fn open_vault(
             root.display()
         );
     }
-    let cfg_bytes = fs::read(root.join("vault.cfg.json")).context("read vault.cfg.json")?;
-    let config: VaultConfig = serde_json::from_slice(&cfg_bytes)?;
+    let config = read_config(backing)?;
     let pub_bytes = fs::read(root.join(&config.pub_name)).context("read public key")?;
     let public = decode_public_key(&pub_bytes)
         .map_err(|e| anyhow::anyhow!("decode pub: {e}"))?
