@@ -62,13 +62,16 @@ After lock, browse `BACKING/PQKVault/objects/` — only `.pqk` ciphertext and va
 
 ```
 BACKING/
-  PQKVault/
+  PQK Secure.app/       # preferred end-user package (see packaging/macos/)
+  .PQKVault/            # Finder-hidden (legacy name PQKVault also accepted)
     README.txt
     vault.cfg.json      # key_path hint, volume name
     id.pqkpub
     map.pqk             # encrypted path map (random object IDs)
     objects/<id>.pqk    # per-file CIPHER_FILE objects
 ```
+
+End-user sticks should expose only **PQK Secure.app**. Build with `./packaging/macos/build-app.sh --dest /Volumes/Stick --bin target/release/pqk-mount`.
 
 ## How to unlock (short)
 

@@ -1,0 +1,340 @@
+#!/bin/bash
+# PQK Secure.app — portable launcher. Backing volume = parent of this .app.
+set -euo pipefail
+
+MACOS_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONTENTS_DIR="$(cd "$MACOS_DIR/.." && pwd)"
+APP_DIR="$(cd "$CONTENTS_DIR/.." && pwd)"
+VOLUME_ROOT="$(cd "$APP_DIR/.." && pwd)"
+BIN="$CONTENTS_DIR/Resources/pqk-mount"
+if [[ -d "$VOLUME_ROOT/.PQKVault" ]]; then
+  VAULT="$VOLUME_ROOT/.PQKVault"
+else
+  VAULT="$VOLUME_ROOT/PQKVault"
+fi
+MOUNTPOINT="${HOME}/pqk-secure"
+TITLE="PQK Secure"
+
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH:-}"
+
+alert() {
+  local heading="$1"
+  local message="$2"
+  local msgfile
+  msgfile="$(mktemp "${TMPDIR:-/tmp}/pqk-msg.XXXXXX")"
+  printf '%s' "$message" >"$msgfile"
+  osascript \
+    -e "set msg to read (POSIX file \"$msgfile\") as «class utf8»" \
+    -e "display alert \"$heading\" message msg as informational" \
+    >/dev/null || true
+  rm -f "$msgfile"
+}
+
+die() {
+  alert "PQK Secure" "$1"
+  echo "$1" >&2
+  exit 1
+}
+
+ask_pass() {
+  local prompt="$1"
+  osascript <<APPLESCRIPT || true
+set r to display dialog "$prompt" default answer "" with hidden answer buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" with title "$TITLE"
+text returned of r
+APPLESCRIPT
+}
+
+confirm_btn() {
+  local title="$1"
+  local message="$2"
+  local cancel="$3"
+  local ok="$4"
+  osascript <<APPLESCRIPT || true
+set r to display dialog "$message" buttons {"$cancel", "$ok"} default button "$ok" cancel button "$cancel" with title "$title"
+button returned of r
+APPLESCRIPT
+}
+
+hide_internals() {
+  # Keep only the .app visible in Finder on this volume.
+  chflags hidden "$VOLUME_ROOT/PQKVault" 2>/dev/null || true
+  chflags hidden "$VOLUME_ROOT/.PQKVault" 2>/dev/null || true
+  chflags hidden "$VOLUME_ROOT/pqk" 2>/dev/null || true
+  chflags hidden "$VOLUME_ROOT/README.txt" 2>/dev/null || true
+  chflags hidden "$VOLUME_ROOT/Unlock PQK Secure.command" 2>/dev/null || true
+  chflags hidden "$VOLUME_ROOT/Lock PQK Secure.command" 2>/dev/null || true
+  chflags hidden "$VOLUME_ROOT/.pqk" 2>/dev/null || true
+}
+
+is_mounted() {
+  mount | grep -F " on ${MOUNTPOINT} " >/dev/null 2>&1
+}
+
+[[ -x "$BIN" ]] || die "This PQK Secure package is incomplete (missing pqk-mount inside the app).
+
+Re-copy PQK Secure.app from a complete build."
+
+# fuse-t
+if [[ ! -e /usr/local/lib/libfuse-t.dylib && ! -d "/Library/Application Support/fuse-t" ]]; then
+  CHOICE="$(osascript <<'APPLESCRIPT' || true
+set r to display dialog "fuse-t is required and is not installed on this Mac.
+
+Install once with Homebrew:
+  brew install --cask fuse-t
+
+Enter your Mac password when asked. Then open PQK Secure again." buttons {"Quit", "Copy brew command"} default button "Copy brew command" with title "fuse-t missing"
+button returned of r
+APPLESCRIPT
+)"
+  if [[ "${CHOICE:-}" == "Copy brew command" ]]; then
+    printf '%s' 'brew install --cask fuse-t' | pbcopy
+    alert "Copied" "Paste into Terminal:
+brew install --cask fuse-t"
+  fi
+  exit 1
+fi
+
+mkdir -p "$MOUNTPOINT"
+hide_internals
+
+STATUS_JSON="$("$BIN" status --backing "$VOLUME_ROOT" 2>/dev/null || echo '{}')"
+NEEDS_SETUP="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("needs_setup") or d.get("demo") or not d.get("vault_exists") else "no")' "$STATUS_JSON" 2>/dev/null || echo yes)"
+HAS_KEYCHAIN="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("keychain") else "no")' "$STATUS_JSON" 2>/dev/null || echo no)"
+VAULT_EXISTS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print("yes" if d.get("vault_exists") else "no")' "$STATUS_JSON" 2>/dev/null || echo no)"
+
+do_lock() {
+  ERRFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-err.XXXXXX")"
+  set +e
+  "$BIN" lock --mountpoint "$MOUNTPOINT" >"$ERRFILE" 2>&1
+  set -e
+  if is_mounted; then
+    die "Could not lock. Close Finder windows using PQK Secure and try again.
+
+$(cat "$ERRFILE" 2>/dev/null || true)"
+  fi
+  rm -f "$ERRFILE"
+  hide_internals
+  alert "Locked" "PQK Secure is locked.
+
+Files on this device stay encrypted. You can eject the disk from Finder."
+}
+
+do_setup_and_unlock() {
+  # HARD WARNING — must acknowledge; no backdoor if passphrase is lost.
+  ACK="$(osascript <<'APPLESCRIPT' || true
+set r to display dialog "CRITICAL — read carefully
+
+If you forget your passphrase AND you do not have Touch ID / Keychain unlock set up on this Mac, every file in PQK Secure is permanently unrecoverable.
+
+There is no reset email, no master key, and no backdoor.
+
+• Choose a passphrase you will remember, or store it in a password manager
+• Optional Touch ID unlock only works on Macs where you saved it
+
+Do you understand that lost passphrase = permanent data loss?" buttons {"Cancel", "I understand — continue"} default button "I understand — continue" cancel button "Cancel" with title "PQK Secure — no recovery"
+button returned of r
+APPLESCRIPT
+)"
+  [[ "${ACK:-}" == "I understand — continue" ]] || exit 0
+
+  if [[ "$VAULT_EXISTS" == "yes" ]]; then
+    CHOICE="$(confirm_btn "First-time setup" "This device still needs your own passphrase (any demo key will be replaced).
+
+Existing encrypted files are kept when possible (key re-wrap).
+
+Volume: ${VOLUME_ROOT}" "Cancel" "Choose passphrase")"
+    [[ "${CHOICE:-}" == "Choose passphrase" ]] || exit 0
+  else
+    CHOICE="$(confirm_btn "Create encrypted store" "No vault yet on this device.
+
+PQK Secure will create an encrypted store on:
+${VOLUME_ROOT}
+
+You will choose a passphrase. Lose it without Keychain recovery and the data is gone forever." "Cancel" "Create")"
+    [[ "${CHOICE:-}" == "Create" ]] || exit 0
+  fi
+
+  local PASSFILE P1 P2
+  PASSFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-pass.XXXXXX")"
+  chmod 600 "$PASSFILE"
+  trap 'rm -P "$PASSFILE" 2>/dev/null || rm -f "$PASSFILE"' RETURN
+
+  while true; do
+    P1="$(ask_pass "Create your PQK Secure passphrase:")"
+    [[ -n "${P1:-}" ]] || exit 0
+    P2="$(ask_pass "Confirm passphrase:")"
+    [[ -n "${P2:-}" ]] || exit 0
+    if [[ "$P1" == "$P2" ]]; then
+      break
+    fi
+    alert "Mismatch" "Passphrases did not match. Try again."
+  done
+  if [[ "$P1" == "smoke-test-passphrase" ]]; then
+    die "That passphrase is reserved for old demos. Choose a different one."
+  fi
+  printf '%s' "$P1" >"$PASSFILE"
+  unset P1 P2
+
+  ERRFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-err.XXXXXX")"
+  set +e
+  "$BIN" setup --backing "$VOLUME_ROOT" --passphrase-file "$PASSFILE" >"$ERRFILE" 2>&1
+  RC=$?
+  set -e
+  if [[ $RC -ne 0 ]]; then
+    ERR="$(cat "$ERRFILE" 2>/dev/null || true)"
+    CHOICE="$(confirm_btn "Reset required" "Could not keep old vault data:
+
+${ERR}
+
+Wipe and create a NEW empty encrypted store on this device?
+ALL previous PQK Secure files on this stick will be deleted." "Cancel" "Wipe and create new")"
+    [[ "${CHOICE:-}" == "Wipe and create new" ]] || exit 1
+    set +e
+    "$BIN" setup --backing "$VOLUME_ROOT" --passphrase-file "$PASSFILE" --wipe --i-understand-wipe >"$ERRFILE" 2>&1
+    RC=$?
+    set -e
+    [[ $RC -eq 0 ]] || die "Setup failed.
+$(cat "$ERRFILE" 2>/dev/null || true)"
+  fi
+  rm -f "$ERRFILE"
+  hide_internals
+
+  CHOICE="$(confirm_btn "Save to Keychain?" "Setup complete.
+
+Save your passphrase in this Mac’s login keychain for Touch ID (or Mac password) unlock later?
+
+If you skip this and forget the passphrase, data is permanently lost." "Not now" "Save for Touch ID")"
+  if [[ "${CHOICE:-}" == "Save for Touch ID" ]]; then
+    "$BIN" keychain-store --backing "$VOLUME_ROOT" --passphrase-file "$PASSFILE" >/dev/null 2>&1 || \
+      alert "Keychain" "Could not save to Keychain. You can still unlock with your passphrase."
+  fi
+
+  set +e
+  "$BIN" unlock --backing "$VOLUME_ROOT" --mountpoint "$MOUNTPOINT" --passphrase-file "$PASSFILE" --background >"$ERRFILE" 2>&1
+  RC=$?
+  set -e
+  rm -P "$PASSFILE" 2>/dev/null || rm -f "$PASSFILE"
+  trap - RETURN
+  [[ $RC -eq 0 ]] && is_mounted || die "Setup OK but mount failed.
+$(cat "$ERRFILE" 2>/dev/null || true)"
+  rm -f "$ERRFILE"
+
+  CHOICE="$(confirm_btn "Unlocked" "PQK Secure is unlocked.
+
+• Finder volume: \"PQK Secure\"
+• Folder: ${MOUNTPOINT}
+
+Copy files there to encrypt them onto this device.
+Open this app again and choose Lock when finished." "Done" "Open PQK Secure")"
+  [[ "${CHOICE:-}" == "Open PQK Secure" ]] && open "$MOUNTPOINT" || true
+}
+
+do_unlock() {
+  local METHOD="passphrase"
+  if [[ "$HAS_KEYCHAIN" == "yes" ]]; then
+    CHOICE="$(osascript <<APPLESCRIPT || true
+set r to display dialog "Unlock PQK Secure on:
+${VOLUME_ROOT}
+
+• Touch ID / Keychain — saved passphrase on this Mac
+• Enter passphrase — type it yourself" buttons {"Cancel", "Enter passphrase", "Touch ID / Keychain"} default button "Touch ID / Keychain" cancel button "Cancel" with title "$TITLE"
+button returned of r
+APPLESCRIPT
+)"
+    case "${CHOICE:-}" in
+      "Touch ID / Keychain") METHOD="keychain" ;;
+      "Enter passphrase") METHOD="passphrase" ;;
+      *) exit 0 ;;
+    esac
+  else
+    CHOICE="$(confirm_btn "$TITLE" "Unlock the encrypted store on:
+${VOLUME_ROOT}
+
+After unlock, copy files into Finder volume \"PQK Secure\"." "Cancel" "Enter passphrase")"
+    [[ "${CHOICE:-}" == "Enter passphrase" ]] || exit 0
+  fi
+
+  PASSFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-pass.XXXXXX")"
+  chmod 600 "$PASSFILE"
+  trap 'rm -P "$PASSFILE" 2>/dev/null || rm -f "$PASSFILE"' RETURN
+  ERRFILE="$(mktemp "${TMPDIR:-/tmp}/pqk-err.XXXXXX")"
+
+  set +e
+  if [[ "$METHOD" == "keychain" ]]; then
+    "$BIN" unlock --backing "$VOLUME_ROOT" --mountpoint "$MOUNTPOINT" --from-keychain --background >"$ERRFILE" 2>&1
+  else
+    PASS="$(ask_pass "PQK Secure passphrase:")"
+    [[ -n "${PASS:-}" ]] || exit 0
+    printf '%s' "$PASS" >"$PASSFILE"
+    unset PASS
+    "$BIN" unlock --backing "$VOLUME_ROOT" --mountpoint "$MOUNTPOINT" --passphrase-file "$PASSFILE" --background >"$ERRFILE" 2>&1
+  fi
+  RC=$?
+  set -e
+
+  if [[ $RC -ne 0 ]] || ! is_mounted; then
+    die "Unlock failed.
+$(cat "$ERRFILE" 2>/dev/null || true)"
+  fi
+  rm -f "$ERRFILE"
+
+  if [[ "$HAS_KEYCHAIN" != "yes" && "$METHOD" == "passphrase" ]]; then
+    CHOICE="$(confirm_btn "Save to Keychain?" "Unlocked.
+
+Save this passphrase in your login keychain for Touch ID next time?
+
+Reminder: without passphrase or Keychain, encrypted data cannot be recovered." "Not now" "Save for Touch ID")"
+    if [[ "${CHOICE:-}" == "Save for Touch ID" ]]; then
+      "$BIN" keychain-store --backing "$VOLUME_ROOT" --passphrase-file "$PASSFILE" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -P "$PASSFILE" 2>/dev/null || rm -f "$PASSFILE"
+  trap - RETURN
+
+  CHOICE="$(confirm_btn "Unlocked" "PQK Secure is unlocked.
+
+Copy files into the Finder volume \"PQK Secure\" (or ${MOUNTPOINT}).
+Open this app again to Lock when finished." "Done" "Open PQK Secure")"
+  [[ "${CHOICE:-}" == "Open PQK Secure" ]] && open "$MOUNTPOINT" || true
+}
+
+# --- Main ---
+if is_mounted; then
+  CHOICE="$(osascript <<APPLESCRIPT || true
+set r to display dialog "PQK Secure is unlocked.
+
+Volume: ${VOLUME_ROOT}
+Mount: ${MOUNTPOINT}
+
+Copy files into Finder’s \"PQK Secure\" volume to encrypt them." buttons {"Quit", "Open in Finder", "Lock"} default button "Lock" cancel button "Quit" with title "$TITLE"
+button returned of r
+APPLESCRIPT
+)"
+  case "${CHOICE:-}" in
+    "Lock") do_lock ;;
+    "Open in Finder") open "$MOUNTPOINT" ;;
+    *) exit 0 ;;
+  esac
+  exit 0
+fi
+
+if [[ "$NEEDS_SETUP" == "yes" ]]; then
+  do_setup_and_unlock
+  exit 0
+fi
+
+CHOICE="$(osascript <<APPLESCRIPT || true
+set r to display dialog "PQK Secure
+
+Encrypted store on:
+${VOLUME_ROOT}
+
+Unlock to work with your files, or Quit." buttons {"Quit", "Unlock"} default button "Unlock" cancel button "Quit" with title "$TITLE"
+button returned of r
+APPLESCRIPT
+)"
+case "${CHOICE:-}" in
+  "Unlock") do_unlock ;;
+  *) exit 0 ;;
+esac
+exit 0

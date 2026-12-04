@@ -21,7 +21,9 @@ use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-pub const VAULT_DIR_NAME: &str = "PQKVault";
+pub const VAULT_DIR_NAME: &str = ".PQKVault";
+/// Legacy un-dotted name (pre–single-app packaging). Still opened if present.
+pub const VAULT_DIR_NAME_LEGACY: &str = "PQKVault";
 pub const VOLUME_NAME: &str = "PQK Secure";
 const MAP_AAD: &str = "pqk-vault-map-v0";
 const OBJECT_ID_LEN: usize = 16;
@@ -83,7 +85,16 @@ pub struct OpenVault {
 }
 
 pub fn vault_root(backing: &Path) -> PathBuf {
-    backing.join(VAULT_DIR_NAME)
+    let hidden = backing.join(VAULT_DIR_NAME);
+    let legacy = backing.join(VAULT_DIR_NAME_LEGACY);
+    if hidden.is_dir() {
+        hidden
+    } else if legacy.is_dir() {
+        legacy
+    } else {
+        // New vaults are created as a Finder-hidden dot directory.
+        hidden
+    }
 }
 
 pub fn default_key_dir() -> PathBuf {
